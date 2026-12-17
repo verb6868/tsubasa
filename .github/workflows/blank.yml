@@ -1,0 +1,131 @@
+name: Build and Release tsubasa-tun
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "发布 Tag (例如 v1.3.0-rc25-quic.2，留空则使用当前 Tag 或默认版本)"
+        required: false
+        type: string
+      upstream_ref:
+        description: "上游 AFK-in-RL/tsubasa ref"
+        required: false
+        default: "v1.0.0-rc.2.5"
+        type: string
+      build_version:
+        description: "二进制内嵌版本号 (-X version.Version)"
+        required: false
+        default: "1.3.0-rc25-quic.2"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine release metadata
+        id: meta
+        run: |
+          if [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${{ inputs.build_version }}"
+          fi
+
+          VERSION_CLEAN="${TAG#v}"
+          if [[ -n "${{ inputs.build_version }}" && "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VERSION_CLEAN="${{ inputs.build_version }}"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION_CLEAN}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout upstream tsubasa
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-in-RL/tsubasa
+          ref: ${{ inputs.upstream_ref || 'v1.0.0-rc.2.5' }}
+          fetch-depth: 1
+          path: src
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Apply QUIC obfs patch
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path(".")
+
+          def patch(rel, replacements):
+              p = root / rel
+              s = p.read_text()
+              for old, new in replacements:
+                  assert old in s, f"missing anchor in {rel}: {old[:60]!r}"
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+
+          patch("internal/obfs/obfs.go", [
+              ("\tModeTLS               // a TLS application-data record header\n)",
+               "\tModeTLS               // a TLS application-data record header\n\tModeQUIC              // QUIC short-header look: 0x40-0x7f + 4 random bytes\n)"),
+              ("\tcase ModeTLS:\n\t\treturn \"tls\"\n\tdefault:",
+               "\tcase ModeTLS:\n\t\treturn \"tls\"\n\tcase ModeQUIC:\n\t\treturn \"quic\"\n\tdefault:"),
+              ("\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}",
+               "\t} else if Mode(o.mode.Load()) == ModeQUIC {\n"
+               "\t\t// QUIC short-header look: fixed bit set, low bits and 4-byte connection id random.\n"
+               "\t\tmustRand(out[:prefixLen+nonceLen])\n"
+               "\t\tout[0] = 0x40 | (out[0] & 0x3f)\n"
+               "\t} else {\n\t\t// Random prefix + nonce in one draw: no fixed bytes anywhere.\n\t\tmustRand(out[:prefixLen+nonceLen])\n\t}"),
+          ])
+          patch("relay/config.go", [
+              ("if c.ObfsPrefix != \"\" && c.ObfsPrefix != \"none\" && c.ObfsPrefix != \"tls\" {",
+               "if c.ObfsPrefix != \"\" && c.ObfsPrefix != \"none\" && c.ObfsPrefix != \"tls\" && c.ObfsPrefix != \"quic\" {"),
+          ])
+          patch("relay/obfswire.go", [
+              ("func (c Config) obfsMode() obfs.Mode {\n\tif c.ObfsPrefix == \"tls\" {\n\t\treturn obfs.ModeTLS\n\t}\n\treturn obfs.ModePlain\n}",
+               "func (c Config) obfsMode() obfs.Mode {\n\tswitch c.ObfsPrefix {\n\tcase \"tls\":\n\t\treturn obfs.ModeTLS\n\tcase \"quic\":\n\t\treturn obfs.ModeQUIC\n\t}\n\treturn obfs.ModePlain\n}"),
+          ])
+          patch("cmd/tsubasa-tun/main.go", [
+              ("obfs prefix for this node's egress: none|tls (the peer decodes either, so it need NOT match)",
+               "obfs prefix for this node's egress: none|tls|quic (the peer decodes any, so it need NOT match)"),
+          ])
+          print("QUIC-prefix patch applied cleanly.")
+          PY
+
+      - name: Build linux/amd64 binary
+        working-directory: src
+        env:
+          CGO_ENABLED: 0
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          mkdir -p ../dist
+          go build -trimpath \
+            -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=${{ steps.meta.outputs.version }}" \
+            -o ../dist/tsubasa-tun-linux-amd64 ./cmd/tsubasa-tun
+
+          sha256sum ../dist/tsubasa-tun-linux-amd64 > ../dist/tsubasa-tun-linux-amd64.sha256
+          chmod +x ../dist/tsubasa-tun-linux-amd64
+          ../dist/tsubasa-tun-linux-amd64 -version || true
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Yamabiko / Tsubasa ${{ steps.meta.outputs.tag }}"
+          files: |
+            dist/tsubasa-tun-linux-amd64
+            dist/tsubasa-tun-linux-amd64.sha256
+          generate_release_notes: true
