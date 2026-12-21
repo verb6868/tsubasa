@@ -25,7 +25,7 @@ permissions:
   contents: write
 
 jobs:
-  build-linux-amd64:
+  build-and-release:
     runs-on: ubuntu-latest
     steps:
       - name: Determine release metadata
@@ -116,9 +116,23 @@ jobs:
             -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=${{ steps.meta.outputs.version }}" \
             -o ../dist/tsubasa-tun-linux-amd64 ./cmd/tsubasa-tun
 
-          sha256sum ../dist/tsubasa-tun-linux-amd64 > ../dist/tsubasa-tun-linux-amd64.sha256
+          (cd ../dist && sha256sum tsubasa-tun-linux-amd64 > tsubasa-tun-linux-amd64.sha256)
           chmod +x ../dist/tsubasa-tun-linux-amd64
           ../dist/tsubasa-tun-linux-amd64 -version || true
+
+      - name: Build windows/amd64 binary
+        working-directory: src
+        env:
+          CGO_ENABLED: 0
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          mkdir -p ../dist
+          go build -trimpath \
+            -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=${{ steps.meta.outputs.version }}" \
+            -o ../dist/tsubasa-tun-windows-amd64.exe ./cmd/tsubasa-tun
+
+          (cd ../dist && sha256sum tsubasa-tun-windows-amd64.exe > tsubasa-tun-windows-amd64.exe.sha256)
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -128,4 +142,6 @@ jobs:
           files: |
             dist/tsubasa-tun-linux-amd64
             dist/tsubasa-tun-linux-amd64.sha256
+            dist/tsubasa-tun-windows-amd64.exe
+            dist/tsubasa-tun-windows-amd64.exe.sha256
           generate_release_notes: true
