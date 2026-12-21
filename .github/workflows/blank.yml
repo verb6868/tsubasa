@@ -1,4 +1,4 @@
-name: Build and Release tsubasa-tun
+name: Build and Release tsubasa & yamabiko
 
 on:
   push:
@@ -14,6 +14,11 @@ on:
         description: "上游 AFK-in-RL/tsubasa ref"
         required: false
         default: "v1.0.0-rc.2.5"
+        type: string
+      yamabiko_ref:
+        description: "上游 AFK-in-RL/yamabiko ref"
+        required: false
+        default: "main"
         type: string
       build_version:
         description: "二进制内嵌版本号 (-X version.Version)"
@@ -55,13 +60,23 @@ jobs:
           fetch-depth: 1
           path: src
 
+      - name: Checkout upstream yamabiko
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-in-RL/yamabiko
+          ref: ${{ inputs.yamabiko_ref || 'main' }}
+          fetch-depth: 1
+          path: yamabiko
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: src/go.mod
-          cache-dependency-path: src/go.sum
+          cache-dependency-path: |
+            src/go.sum
+            yamabiko/go.sum
 
-      - name: Apply QUIC obfs patch
+      - name: Apply QUIC obfs patch to tsubasa
         working-directory: src
         run: |
           python3 - <<'PY'
@@ -101,10 +116,10 @@ jobs:
               ("obfs prefix for this node's egress: none|tls (the peer decodes either, so it need NOT match)",
                "obfs prefix for this node's egress: none|tls|quic (the peer decodes any, so it need NOT match)"),
           ])
-          print("QUIC-prefix patch applied cleanly.")
+          print("QUIC-prefix patch applied cleanly to tsubasa.")
           PY
 
-      - name: Build linux/amd64 binary
+      - name: Build tsubasa-tun (linux/amd64)
         working-directory: src
         env:
           CGO_ENABLED: 0
@@ -120,19 +135,42 @@ jobs:
           chmod +x ../dist/tsubasa-tun-linux-amd64
           ../dist/tsubasa-tun-linux-amd64 -version || true
 
-      - name: Build windows/amd64 binary
-        working-directory: src
+      - name: Patch & Build yamabiko (windows/amd64)
+        working-directory: yamabiko
         env:
           CGO_ENABLED: 0
           GOOS: windows
           GOARCH: amd64
         run: |
+          # 将 yamabiko 的 tsubasa 依赖指向打过 QUIC 补丁的本地源码
+          go mod edit -replace github.com/AFK-in-RL/tsubasa=../src
+          go mod tidy
+
+          # 如果 yamabiko 自身有 obfs.prefix 白名单校验，自动放行 quic
+          python3 - <<'PY'
+          from pathlib import Path
+          patched = []
+          for p in Path(".").rglob("*.go"):
+              s = p.read_text()
+              if '!= "tls"' in s and '!= "none"' in s and '!= "quic"' not in s:
+                  s2 = s.replace('!= "tls"', '!= "tls" && v != "quic"') if 'v != "tls"' in s else s
+                  if s2 != s:
+                      p.write_text(s2)
+                      patched.append(str(p))
+          print("yamabiko patched files:", patched or "none needed")
+          PY
+
+          PKG="."
+          if [[ -d "./cmd/yamabiko" ]]; then
+            PKG="./cmd/yamabiko"
+          fi
+
           mkdir -p ../dist
           go build -trimpath \
-            -ldflags "-s -w -X github.com/AFK-in-RL/tsubasa/version.Version=${{ steps.meta.outputs.version }}" \
-            -o ../dist/tsubasa-tun-windows-amd64.exe ./cmd/tsubasa-tun
+            -ldflags "-s -w" \
+            -o ../dist/yamabiko-windows-amd64.exe "$PKG"
 
-          (cd ../dist && sha256sum tsubasa-tun-windows-amd64.exe > tsubasa-tun-windows-amd64.exe.sha256)
+          (cd ../dist && sha256sum yamabiko-windows-amd64.exe > yamabiko-windows-amd64.exe.sha256)
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -142,6 +180,6 @@ jobs:
           files: |
             dist/tsubasa-tun-linux-amd64
             dist/tsubasa-tun-linux-amd64.sha256
-            dist/tsubasa-tun-windows-amd64.exe
-            dist/tsubasa-tun-windows-amd64.exe.sha256
+            dist/yamabiko-windows-amd64.exe
+            dist/yamabiko-windows-amd64.exe.sha256
           generate_release_notes: true
