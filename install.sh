@@ -2,18 +2,6 @@
 # ==============================================================================
 # Yamabiko / Tsubasa 自建节点一键部署脚本 (预编译 Releases 二进制版)
 #
-# 功能特性:
-#   - 直接从 GitHub Releases 下载预编译二进制，免去 VPS 源码拉取与 Go 编译
-#   - 支持 --release-tag 指定版本号 (默认自动拉取 latest Release)
-#   - 支持 QUIC 外形 obfs 前缀 (-obfs-prefix quic)
-#   - 端口跳跃默认自动扫描本机空闲 UDP 端口段 (避开内核临时端口段/已占用端口/主端口)
-#   - 开启 -streams (端到端 BBR + Tail-FEC)、-multi (多设备)、-fec (HARQ)、-obfs
-#   - 自动配置持久化 nftables UDP 端口跳跃 (自动选段或手动 --hop)
-#   - 可选 --domain 自动申请 Let's Encrypt 证书并开启 TCP/TLS 自动回落 + 续签自动重启
-#   - 自动适配低内存 VPS 运行期 GOMEMLIMIT
-#   - 零破坏性共存：不降级已有高内核缓冲，不触碰 nginx/xray/sshd 等现有服务
-#   - 部署完毕自动验收并输出可直接导入全平台 Yamabiko 客户端的 tsubasa:// 链接
-#
 # 用法示例:
 #   bash install.sh                                  # 默认一键安装 (纯 UDP + 端口跳跃)
 #   bash install.sh --release-tag v1.3.0-rc25-quic.2 # 指定下载某个 Release 版本
@@ -33,7 +21,7 @@ set -euo pipefail
 
 # ---------- 默认参数 ----------
 RELEASE_REPO="verb6868/tsubasa"
-RELEASE_TAG=""          # 空 = latest，非空 = 指定 tag (如 v1.3.0-rc25-quic.2)
+RELEASE_TAG=""          # 空 = latest，非空 = 指定 tag
 CLIENT_DOWNLOAD_URL="https://github.com/wwx0wwx/tsubasa/releases/latest/download/YamabikoGo-rc2.5-p1-windows-amd64.zip"
 
 BIN_PATH="/usr/local/bin/tsubasa-tun"
@@ -51,6 +39,7 @@ TCP_PORT=""
 HOP_RANGE=""            # 空 = 安装时自动扫描本机空闲 UDP 端口段
 HOP_SIZE="1000"         # 自动选段时的端口数量
 OBFS_PREFIX="quic"      # quic|tls|none，仅影响服务端出向包外形
+OBFS_PREFIX_SET="0"     # 标记用户是否显式传入 --obfs-prefix
 ENABLE_HOP="1"
 TUN_ADDR="10.9.0.1/24"
 DOMAIN=""
@@ -131,7 +120,7 @@ parse_args() {
             --tcp-port)    [[ $# -ge 2 ]] || die "--tcp-port 需要参数"; TCP_PORT="$2"; shift 2 ;;
             --hop)         [[ $# -ge 2 ]] || die "--hop 需要参数"; HOP_RANGE="$2"; ENABLE_HOP="1"; shift 2 ;;
             --hop-size)    [[ $# -ge 2 ]] || die "--hop-size 需要参数"; HOP_SIZE="$2"; shift 2 ;;
-            --obfs-prefix) [[ $# -ge 2 ]] || die "--obfs-prefix 需要参数"; OBFS_PREFIX="$2"; shift 2 ;;
+            --obfs-prefix) [[ $# -ge 2 ]] || die "--obfs-prefix 需要参数"; OBFS_PREFIX="$2"; OBFS_PREFIX_SET="1"; shift 2 ;;
             --no-hop)      ENABLE_HOP="0"; shift ;;
             --domain)      [[ $# -ge 2 ]] || die "--domain 需要参数"; DOMAIN="$2"; shift 2 ;;
             --cert)        [[ $# -ge 2 ]] || die "--cert 需要参数"; CERT_PATH="$2"; shift 2 ;;
@@ -155,9 +144,7 @@ parse_args() {
 
 # ---------- 基础检查与工具函数 ----------
 require_root() {
-    if [[ "${EUID}" -ne 0 ]]; then
-        die "请使用 root 权限运行本脚本 (例如: sudo bash $0)"
-    fi
+    [[ "${EUID}" -eq 0 ]] || die "请使用 root 权限运行本脚本 (例如: sudo bash $0)"
 }
 
 require_linux_systemd() {
@@ -180,18 +167,12 @@ validate_inputs() {
     fi
     if [[ "${ENABLE_HOP}" == "1" ]]; then
         if [[ -n "${HOP_RANGE}" ]]; then
-            if [[ ! "${HOP_RANGE}" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-                die "无效端口跳跃区间: ${HOP_RANGE} (格式示例: 15000-15999)"
-            fi
-            local lo="${BASH_REMATCH[1]}"
-            local hi="${BASH_REMATCH[2]}"
-            if (( lo < 1 || hi > 65535 || lo >= hi )); then
-                die "无效端口跳跃范围: ${HOP_RANGE}"
-            fi
+            [[ "${HOP_RANGE}" =~ ^([0-9]+)-([0-9]+)$ ]] || die "无效端口跳跃区间: ${HOP_RANGE} (格式示例: 15000-15999)"
+            local lo="${BASH_REMATCH[1]}" hi="${BASH_REMATCH[2]}"
+            (( lo >= 1 && hi <= 65535 && lo < hi )) || die "无效端口跳跃范围: ${HOP_RANGE}"
         fi
-        if [[ ! "${HOP_SIZE}" =~ ^[0-9]+$ ]] || (( HOP_SIZE < 1 || HOP_SIZE > 60000 )); then
-            die "无效 --hop-size: ${HOP_SIZE} (范围 1-60000)"
-        fi
+        [[ "${HOP_SIZE}" =~ ^[0-9]+$ ]] && (( HOP_SIZE >= 1 && HOP_SIZE <= 60000 )) \
+            || die "无效 --hop-size: ${HOP_SIZE} (范围 1-60000)"
     fi
     case "${OBFS_PREFIX}" in
         none|tls|quic) ;;
@@ -228,10 +209,9 @@ detect_wan_if() {
 }
 
 detect_public_ip() {
-    local ip=""
-    local url
+    local ip="" url
     for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ip.sb" "https://ipv4.icanhazip.com"; do
-        ip="$(curl -4 -fsS --max-time 4 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+        ip="$(curl -4 -fsS --connect-timeout 3 --max-time 4 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
         if [[ "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "${ip}"
             return
@@ -245,7 +225,7 @@ detect_public_ip() {
 
 detect_default_node_name() {
     local cc=""
-    cc="$(curl -4 -fsS --max-time 3 "https://ipinfo.io/country" 2>/dev/null | tr -dc 'A-Za-z' || true)"
+    cc="$(curl -4 -fsS --connect-timeout 2 --max-time 3 "https://ipinfo.io/country" 2>/dev/null | tr -dc 'A-Za-z' || true)"
     if [[ -n "${cc}" && "${#cc}" -eq 2 ]]; then
         echo "${cc}-Yamabiko"
         return
@@ -269,42 +249,67 @@ get_ram_mb() {
     awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024
 }
 
-# ---------- 1. 安装基础依赖 ----------
+# ---------- 1. 检查并按需安装基础依赖 ----------
 install_deps() {
-    local need_certbot="$1"
-    local pkgs=(curl nftables iproute2 ca-certificates python3 openssl)
-    if [[ "${need_certbot}" == "1" ]]; then
-        pkgs+=(certbot)
+    local need_certbot="${1:-0}"
+    local missing_pkgs=()
+
+    command -v curl    >/dev/null 2>&1 || missing_pkgs+=(curl)
+    command -v nft     >/dev/null 2>&1 || missing_pkgs+=(nftables)
+    if ! command -v ip >/dev/null 2>&1 || ! command -v ss >/dev/null 2>&1; then
+        missing_pkgs+=(iproute2)
+    fi
+    command -v python3 >/dev/null 2>&1 || missing_pkgs+=(python3)
+    command -v openssl >/dev/null 2>&1 || missing_pkgs+=(openssl)
+    if [[ ! -f /etc/ssl/certs/ca-certificates.crt && ! -f /etc/pki/tls/certs/ca-bundle.crt ]]; then
+        missing_pkgs+=(ca-certificates)
+    fi
+    if [[ "${need_certbot}" == "1" ]] && ! command -v certbot >/dev/null 2>&1; then
+        missing_pkgs+=(certbot)
     fi
 
-    if command -v apt-get >/dev/null 2>&1; then
-        info "安装基础依赖 (apt)..."
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq "${pkgs[@]}" >/dev/null
-    elif command -v dnf >/dev/null 2>&1; then
-        info "安装基础依赖 (dnf)..."
-        dnf install -y -q "${pkgs[@]}" >/dev/null
-    elif command -v yum >/dev/null 2>&1; then
-        info "安装基础依赖 (yum)..."
-        yum install -y -q "${pkgs[@]}" >/dev/null
+    if [[ "${#missing_pkgs[@]}" -eq 0 ]]; then
+        ok "基础依赖均已就绪，跳过安装"
     else
-        warn "未识别包管理器 (非 apt/dnf/yum)，请确保已安装: ${pkgs[*]}"
+        info "检测到缺失依赖: ${missing_pkgs[*]}，开始安装..."
+        if command -v apt-get >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends "${missing_pkgs[@]}" >/dev/null
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y -q "${missing_pkgs[@]}" >/dev/null
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y -q "${missing_pkgs[@]}" >/dev/null
+        else
+            die "未识别包管理器 (非 apt/dnf/yum)，请手动安装: ${missing_pkgs[*]}"
+        fi
+        ok "缺失依赖安装完成"
     fi
 
-    for cmd in curl nft ip python3 openssl; do
+    local req_cmds=(curl nft ip ss python3 openssl)
+    [[ "${need_certbot}" == "1" ]] && req_cmds+=(certbot)
+    local cmd
+    for cmd in "${req_cmds[@]}"; do
         command -v "${cmd}" >/dev/null 2>&1 || die "缺少必需命令: ${cmd}"
     done
 }
 
-# ---------- 2. 从 GitHub Releases 下载或安装预编译二进制 ----------
+# ---------- 2. 从 GitHub Releases 下载或原子安装预编译二进制 ----------
+atomic_install_bin() {
+    local src_file="$1"
+    local tmp_target="${BIN_PATH}.new.$$"
+
+    if [[ -f "${BIN_PATH}" ]]; then
+        cp -a "${BIN_PATH}" "${BIN_PATH}.bak"
+    fi
+    install -m 0755 "${src_file}" "${tmp_target}"
+    mv -f "${tmp_target}" "${BIN_PATH}"
+}
+
 install_binary_from_release() {
     if [[ -n "${PREBUILT_BIN}" ]]; then
         info "使用本地预编译二进制: ${PREBUILT_BIN}"
-        if [[ -f "${BIN_PATH}" ]]; then
-            cp -a "${BIN_PATH}" "${BIN_PATH}.bak"
-        fi
-        install -m 0755 "${PREBUILT_BIN}" "${BIN_PATH}"
+        atomic_install_bin "${PREBUILT_BIN}"
         ok "已安装二进制: $("${BIN_PATH}" -version 2>&1 || echo "${BIN_PATH}")"
         return
     fi
@@ -328,10 +333,10 @@ install_binary_from_release() {
     local dl_bin="${DOWNLOAD_TMP_DIR}/${asset_name}"
     local dl_sha="${DOWNLOAD_TMP_DIR}/${asset_name}.sha256"
 
-    curl -fSL --retry 3 --retry-delay 2 "${bin_url}" -o "${dl_bin}" \
+    curl -fSL --connect-timeout 10 --retry 3 --retry-delay 2 "${bin_url}" -o "${dl_bin}" \
         || die "下载二进制失败: ${bin_url}"
 
-    if curl -fsSL --retry 2 --max-time 10 "${sha_url}" -o "${dl_sha}" 2>/dev/null && [[ -s "${dl_sha}" ]]; then
+    if curl -fsSL --connect-timeout 5 --retry 2 --max-time 10 "${sha_url}" -o "${dl_sha}" 2>/dev/null && [[ -s "${dl_sha}" ]]; then
         local expected_hash actual_hash
         expected_hash="$(awk '{print $1}' "${dl_sha}" | tr -d '[:space:]')"
         if command -v sha256sum >/dev/null 2>&1; then
@@ -347,10 +352,7 @@ install_binary_from_release() {
         warn "未找到 .sha256 校验文件，跳过哈希校验"
     fi
 
-    if [[ -f "${BIN_PATH}" ]]; then
-        cp -a "${BIN_PATH}" "${BIN_PATH}.bak"
-    fi
-    install -m 0755 "${dl_bin}" "${BIN_PATH}"
+    atomic_install_bin "${dl_bin}"
     ok "二进制安装完成: $("${BIN_PATH}" -version 2>&1 || echo "${BIN_PATH}")"
 }
 
@@ -373,10 +375,10 @@ configure_sysctl() {
             echo "net.ipv4.tcp_congestion_control = bbr"
         fi
 
-        if (( cur_rmem < target_max )); then echo "net.core.rmem_max = ${target_max}"; fi
-        if (( cur_wmem < target_max )); then echo "net.core.wmem_max = ${target_max}"; fi
-        if (( cur_rdef < target_def )); then echo "net.core.rmem_default = ${target_def}"; fi
-        if (( cur_wdef < target_def )); then echo "net.core.wmem_default = ${target_def}"; fi
+        (( cur_rmem < target_max )) && echo "net.core.rmem_max = ${target_max}"
+        (( cur_wmem < target_max )) && echo "net.core.wmem_max = ${target_max}"
+        (( cur_rdef < target_def )) && echo "net.core.rmem_default = ${target_def}"
+        (( cur_wdef < target_def )) && echo "net.core.wmem_default = ${target_def}"
     } > "${SYSCTL_FILE}"
 
     sysctl -p "${SYSCTL_FILE}" >/dev/null 2>&1 || warn "部分 sysctl 参数受宿主机内核限制未生效，已跳过"
@@ -433,7 +435,6 @@ check_port_conflicts() {
 choose_hop_range() {
     [[ "${ENABLE_HOP}" == "1" ]] || return 0
     [[ -n "${HOP_RANGE}" ]] && return 0
-    command -v python3 >/dev/null 2>&1 || die "自动选段需要 python3；请用 --hop <起-止> 手动指定"
 
     local picked rc=0
     picked="$(python3 - "${PORT}" "${TCP_PORT}" "${HOP_SIZE}" <<'PY'
@@ -500,7 +501,7 @@ sys.exit(2 if overlap_eph else 0)
 PY
 )" || rc=$?
     [[ ${rc} -ne 1 ]] || die "未找到连续 ${HOP_SIZE} 个空闲 UDP 端口；请用 --hop <起-止> 或 --hop-size 手动指定"
-    [[ ${rc} -ne 2 ]] || warn "本机临时端口段覆盖了大部分端口空间，跳跃段已允许与其重叠；最坏情况偶发外发连接丢包，介意可用 --hop 手动指定"
+    [[ ${rc} -ne 2 ]] || warn "本机临时端口段覆盖了大部分端口空间，跳跃段已允许与其重叠；介意可用 --hop 手动指定"
 
     HOP_RANGE="${picked}"
     info "自动选定空闲 UDP 端口跳跃段: ${HOP_RANGE} (${HOP_SIZE} 个端口)"
@@ -515,21 +516,15 @@ configure_services() {
         psk="${CUSTOM_PSK}"
     elif [[ "${RESET_PSK}" != "1" && -f "${ENV_FILE}" ]]; then
         psk="$(read_env_var TSUBASA_PASSWORD)"
-        if [[ -n "${psk}" ]]; then
-            info "保留已有连接密钥 (如需更换请传 --reset-psk 或 --psk)"
-        fi
+        [[ -n "${psk}" ]] && info "保留已有连接密钥 (如需更换请传 --reset-psk 或 --psk)"
     fi
     if [[ -z "${psk}" ]]; then
         psk="$(python3 -c 'import secrets, string; a = string.ascii_letters + string.digits; print("".join(secrets.choice(a) for _ in range(32)))')"
     fi
 
     local final_name="${NODE_NAME}"
-    if [[ -z "${final_name}" && -f "${ENV_FILE}" ]]; then
-        final_name="$(read_env_var YAMABIKO_NODE_NAME)"
-    fi
-    if [[ -z "${final_name}" ]]; then
-        final_name="$(detect_default_node_name)"
-    fi
+    [[ -z "${final_name}" && -f "${ENV_FILE}" ]] && final_name="$(read_env_var YAMABIKO_NODE_NAME)"
+    [[ -z "${final_name}" ]] && final_name="$(detect_default_node_name)"
     final_name="$(sanitize_name "${final_name}")"
 
     local flags="-mode server -listen :${PORT} -tun-addr ${TUN_ADDR} -gateway -multi -streams -fec -obfs -obfs-prefix ${OBFS_PREFIX}"
@@ -551,15 +546,11 @@ configure_services() {
     fi
 
     local hop_meta="off"
-    if [[ "${ENABLE_HOP}" == "1" ]]; then
-        hop_meta="${HOP_RANGE}"
-    fi
+    [[ "${ENABLE_HOP}" == "1" ]] && hop_meta="${HOP_RANGE}"
 
     {
         echo "TSUBASA_PASSWORD=${psk}"
-        if [[ -n "${gomem}" ]]; then
-            echo "GOMEMLIMIT=${gomem}"
-        fi
+        [[ -n "${gomem}" ]] && echo "GOMEMLIMIT=${gomem}"
         echo "TSUBASA_FLAGS=${flags}"
         echo "YAMABIKO_PORT=${PORT}"
         echo "YAMABIKO_TCP_PORT=${TCP_PORT}"
@@ -637,23 +628,15 @@ EOF
 configure_firewall() {
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         info "检测到 UFW 防火墙已启用，放行节点端口..."
-        if [[ "${ENABLE_HOP}" == "1" ]]; then
-            ufw allow "${HOP_RANGE/-/:}/udp" comment "Yamabiko Tsubasa Hop" >/dev/null 2>&1 || true
-        fi
+        [[ "${ENABLE_HOP}" == "1" ]] && ufw allow "${HOP_RANGE/-/:}/udp" comment "Yamabiko Tsubasa Hop" >/dev/null 2>&1 || true
         ufw allow "${PORT}/udp" comment "Yamabiko Tsubasa UDP" >/dev/null 2>&1 || true
-        if [[ -n "${CERT_PATH}" ]]; then
-            ufw allow "${TCP_PORT}/tcp" comment "Yamabiko Tsubasa TLS" >/dev/null 2>&1 || true
-        fi
+        [[ -n "${CERT_PATH}" ]] && ufw allow "${TCP_PORT}/tcp" comment "Yamabiko Tsubasa TLS" >/dev/null 2>&1 || true
         ok "UFW 规则已放行"
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         info "检测到 firewalld 已启用，放行节点端口..."
-        if [[ "${ENABLE_HOP}" == "1" ]]; then
-            firewall-cmd --permanent --add-port="${HOP_RANGE}/udp" >/dev/null 2>&1 || true
-        fi
+        [[ "${ENABLE_HOP}" == "1" ]] && firewall-cmd --permanent --add-port="${HOP_RANGE}/udp" >/dev/null 2>&1 || true
         firewall-cmd --permanent --add-port="${PORT}/udp" >/dev/null 2>&1 || true
-        if [[ -n "${CERT_PATH}" ]]; then
-            firewall-cmd --permanent --add-port="${TCP_PORT}/tcp" >/dev/null 2>&1 || true
-        fi
+        [[ -n "${CERT_PATH}" ]] && firewall-cmd --permanent --add-port="${TCP_PORT}/tcp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
         ok "firewalld 规则已放行"
     fi
@@ -661,6 +644,7 @@ configure_firewall() {
 
 # ---------- 8. 验收检查 ----------
 verify_deployment() {
+    local allow_return="${1:-0}"
     info "等待 tsubasa-tun 启动并验证虚拟网卡..."
     local i
     for i in $(seq 1 15); do
@@ -673,17 +657,17 @@ verify_deployment() {
     if ! systemctl is-active --quiet tsubasa-tun.service; then
         err "tsubasa-tun 启动失败，最近日志如下:"
         journalctl -u tsubasa-tun.service -n 30 --no-pager >&2 || true
-        exit 1
+        [[ "${allow_return}" == "1" ]] && return 1 || exit 1
     fi
     if ! ip link show dev tsub0 >/dev/null 2>&1; then
         err "未检测到 tsub0 虚拟网卡，最近日志如下:"
         journalctl -u tsubasa-tun.service -n 30 --no-pager >&2 || true
-        exit 1
+        [[ "${allow_return}" == "1" ]] && return 1 || exit 1
     fi
     if [[ "${ENABLE_HOP}" == "1" ]] && ! systemctl is-active --quiet tsubasa-porthop.service; then
         err "tsubasa-porthop 服务未正常运行:"
         journalctl -u tsubasa-porthop.service -n 20 --no-pager >&2 || true
-        exit 1
+        [[ "${allow_return}" == "1" ]] && return 1 || exit 1
     fi
     ok "服务验收通过: tsubasa-tun=active, tsub0=$(ip -4 -o addr show dev tsub0 | awk '{print $4; exit}')"
 }
@@ -720,18 +704,14 @@ print_share_link() {
         fi
         hop="${hop:-off}"
     fi
-    if [[ -z "${name}" ]]; then
-        name="$(detect_default_node_name)"
-    fi
+    [[ -z "${name}" ]] && name="$(detect_default_node_name)"
     name="$(sanitize_name "${name}")"
 
     detect_wan_if 2>/dev/null || true
     pub_ip="$(detect_public_ip)"
 
     query="obfs=${obfs}&hop=${hop}"
-    if [[ -n "${sni}" ]]; then
-        query="${query}&sni=${sni}&transport=auto"
-    fi
+    [[ -n "${sni}" ]] && query="${query}&sni=${sni}&transport=auto"
     link="tsubasa://${psk}@${pub_ip}:${port}?${query}#${name}"
 
     printf '\n'
@@ -754,9 +734,7 @@ print_share_link() {
     printf "  %s\n" "${link}"
     printf '\n'
     printf "${C_YELLOW}  提示:${C_RESET} 请确认云厂商安全组已放行 UDP %s" "$([[ "${hop}" != "off" ]] && echo "${hop}" || echo "${port}")"
-    if [[ -n "${sni}" ]]; then
-        printf " 与 TCP %s" "${tcp_port}"
-    fi
+    [[ -n "${sni}" ]] && printf " 与 TCP %s" "${tcp_port}"
     printf "。\n"
     printf "  常用管理: --status (查状态) | --show-link (查链接) | --upgrade (无损升级) | --uninstall (卸载)\n"
     printf "${C_GREEN}======================================================================${C_RESET}\n\n"
@@ -771,12 +749,18 @@ do_upgrade() {
     install_deps 0
     install_binary_from_release
 
-    local cur_flags cur_obfs
+    local cur_flags cur_obfs target_obfs
     cur_flags="$(read_env_var TSUBASA_FLAGS)"
     cur_obfs="$(read_env_var YAMABIKO_OBFS)"
-    if [[ -n "${cur_flags}" ]] && { ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-streams([[:space:]]|$)' || [[ "${cur_obfs}" != "${OBFS_PREFIX}" ]]; }; then
-        info "更新旧版启动参数 (补齐 -streams，obfs 前缀 -> ${OBFS_PREFIX})..."
-        python3 - "${ENV_FILE}" "${OBFS_PREFIX}" <<'PY'
+    if [[ "${OBFS_PREFIX_SET}" == "1" ]]; then
+        target_obfs="${OBFS_PREFIX}"
+    else
+        target_obfs="${cur_obfs:-quic}"
+    fi
+
+    if [[ -n "${cur_flags}" ]] && { ! printf '%s' "${cur_flags}" | grep -qE '(^|[[:space:]])-streams([[:space:]]|$)' || [[ "${cur_obfs}" != "${target_obfs}" ]]; }; then
+        info "更新启动参数 (补齐 -streams，obfs 前缀 -> ${target_obfs})..."
+        python3 - "${ENV_FILE}" "${target_obfs}" <<'PY'
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
@@ -810,12 +794,17 @@ PY
     fi
 
     systemctl restart tsubasa-tun.service
-    if [[ -f "${HOP_SERVICE}" ]]; then
-        ENABLE_HOP="1"
-    else
-        ENABLE_HOP="0"
+    [[ -f "${HOP_SERVICE}" ]] && ENABLE_HOP="1" || ENABLE_HOP="0"
+
+    if ! verify_deployment 1; then
+        if [[ -f "${BIN_PATH}.bak" ]]; then
+            warn "新版启动验收失败，正在自动回滚至上一版本..."
+            mv -f "${BIN_PATH}.bak" "${BIN_PATH}"
+            systemctl restart tsubasa-tun.service || true
+            die "已回滚至旧版二进制，请检查新版兼容性或日志"
+        fi
+        exit 1
     fi
-    verify_deployment
     print_share_link
 }
 
@@ -826,7 +815,7 @@ do_status() {
     else
         printf "版本      : 未安装\n"
     fi
-    printf "tun 服务  : %s\n" "$(systemctl is-active tsubasa-tun.service 2>/dev/null || true)"
+    printf "tun 服务  : %s\n" "$(systemctl is-active tsubasa-tun.service 2>/dev/null || echo 'inactive')"
     printf "跳跃服务  : %s\n" "$(systemctl is-active tsubasa-porthop.service 2>/dev/null || echo '未启用')"
     printf "虚拟网卡  : %s\n" "$(ip -4 -o addr show dev tsub0 2>/dev/null | awk '{print $4; exit}' || echo '未启动')"
     printf "可用内存  : %s MiB / %s MiB\n" "$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo '?')" "$(get_ram_mb)"
@@ -877,8 +866,6 @@ main() {
             exit 0
             ;;
         upgrade)
-            require_root
-            require_linux_systemd
             do_upgrade
             exit 0
             ;;
@@ -886,14 +873,13 @@ main() {
             require_root
             require_linux_systemd
             validate_inputs
-            detect_wan_if
-            check_port_conflicts
 
             local need_certbot="0"
-            if [[ -n "${DOMAIN}" && -z "${CERT_PATH}" ]]; then
-                need_certbot="1"
-            fi
+            [[ -n "${DOMAIN}" && -z "${CERT_PATH}" ]] && need_certbot="1"
             install_deps "${need_certbot}"
+
+            detect_wan_if
+            check_port_conflicts
             choose_hop_range
 
             install_binary_from_release
