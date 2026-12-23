@@ -1,4 +1,4 @@
-name: Build and Release tsubasa & yamabiko
+name: Build and Release tsubasa & yamabiko (310)
 
 on:
   push:
@@ -7,23 +7,23 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "发布 Tag (例如 v1.3.0-rc25-quic.2，留空则使用当前 Tag 或默认版本)"
+        description: "发布 Tag (例如 v310.30-quic.1，留空则使用当前 Tag 或默认版本)"
         required: false
         type: string
       upstream_ref:
-        description: "上游 AFK-in-RL/tsubasa ref"
+        description: "上游 AFK-in-RL/tsubasa ref (需与 yamabiko 同为 310 代)"
         required: false
-        default: "v1.0.0-rc.2.5"
+        default: "v1.310.29"
         type: string
       yamabiko_ref:
         description: "上游 AFK-in-RL/yamabiko ref"
         required: false
-        default: "main"
+        default: "v310.30"
         type: string
       build_version:
         description: "二进制内嵌版本号 (-X version.Version)"
         required: false
-        default: "1.3.0-rc25-quic.2"
+        default: "310.30-quic.1"
         type: string
 
 permissions:
@@ -56,7 +56,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: AFK-in-RL/tsubasa
-          ref: ${{ inputs.upstream_ref || 'v1.0.0-rc.2.5' }}
+          ref: ${{ inputs.upstream_ref || 'v1.310.29' }}
           fetch-depth: 1
           path: src
 
@@ -64,14 +64,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: AFK-in-RL/yamabiko
-          ref: ${{ inputs.yamabiko_ref || 'main' }}
+          ref: ${{ inputs.yamabiko_ref || 'v310.30' }}
           fetch-depth: 1
           path: yamabiko
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: src/go.mod
+          go-version-file: yamabiko/go.mod
           cache-dependency-path: |
             src/go.sum
             yamabiko/go.sum
@@ -142,11 +142,11 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
-          # 将 yamabiko 的 tsubasa 依赖指向打过 QUIC 补丁的本地源码
+          # 将 yamabiko 的 tsubasa 依赖指向打过 QUIC 补丁的本地 310 源码
           go mod edit -replace github.com/AFK-in-RL/tsubasa=../src
           go mod tidy
 
-          # 如果 yamabiko 自身有 obfs.prefix 白名单校验，自动放行 quic
+          # 放行 yamabiko 侧可能存在的 obfs.prefix 白名单校验
           python3 - <<'PY'
           from pathlib import Path
           patched = []
@@ -160,15 +160,10 @@ jobs:
           print("yamabiko patched files:", patched or "none needed")
           PY
 
-          PKG="."
-          if [[ -d "./cmd/yamabiko" ]]; then
-            PKG="./cmd/yamabiko"
-          fi
-
           mkdir -p ../dist
           go build -trimpath \
             -ldflags "-s -w" \
-            -o ../dist/yamabiko-windows-amd64.exe "$PKG"
+            -o ../dist/yamabiko-windows-amd64.exe ./cmd/yamabiko
 
           (cd ../dist && sha256sum yamabiko-windows-amd64.exe > yamabiko-windows-amd64.exe.sha256)
 
